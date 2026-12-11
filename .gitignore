@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.next/
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# User uploaded photos
+storage/uploads/*
+!storage/uploads/.gitkeep
+
+# Build output
+dist/
+build/
+coverage/
+
+# Editor and OS files
+.vscode/
+.DS_Store
+Thumbs.db
