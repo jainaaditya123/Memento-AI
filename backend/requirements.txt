@@ -1,0 +1,8 @@
+
+fastapi==0.165.2
+uvicorn==0.55.0
+python-multipart==0.0.34
+opencv-contrib-python==5.1.0.95
+numpy==2.5.5
+Pillow==13.0.0
+SQLAlchemy==2.1.10

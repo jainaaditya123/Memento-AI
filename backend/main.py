@@ -1,17 +1,27 @@
 
 from pathlib import Path
 from uuid import uuid4
+from datetime import datetime
+import mimetypes
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
+from PIL import Image, ExifTags
+
+from sqlalchemy import func
+
+from database import Base, engine, SessionLocal
+from models import Photo
+
 from face_engine import search_gallery, DEFAULT_THRESHOLD
 from best_shots import router as best_shots_router
 from duplicate_detector import router as duplicate_router
 from event_detector import router as event_router
 from smart_albums import router as smart_albums_router
+
 
 # --------------------------------------------------
 # APPLICATION
@@ -22,10 +32,18 @@ app = FastAPI(
     description="AI-powered Visual Memory and Photo Discovery Platform",
     version="1.0.0"
 )
+
 app.include_router(best_shots_router)
 app.include_router(duplicate_router)
 app.include_router(event_router)
 app.include_router(smart_albums_router)
+
+
+@app.on_event("startup")
+async def initialize_database():
+    Base.metadata.create_all(bind=engine)
+
+
 # --------------------------------------------------
 # CORS
 # --------------------------------------------------
@@ -63,6 +81,106 @@ MAX_FILE_SIZE = 20 * 1024 * 1024
 
 
 # --------------------------------------------------
+# IMAGE METADATA EXTRACTION
+# --------------------------------------------------
+
+def extract_photo_metadata(image_path: Path):
+    captured_at = None
+    width = None
+    height = None
+    image_format = None
+    image_mode = None
+
+    try:
+        with Image.open(image_path) as image:
+            image_format = image.format
+            image_mode = image.mode
+            width, height = image.size
+
+            exif = image.getexif()
+
+            if exif:
+                exif_data = {
+                    ExifTags.TAGS.get(tag_id, str(tag_id)): value
+                    for tag_id, value in exif.items()
+                }
+
+                date_value = (
+                    exif_data.get("DateTimeOriginal")
+                    or exif_data.get("DateTimeDigitized")
+                    or exif_data.get("DateTime")
+                )
+
+                if date_value:
+                    try:
+                        captured_at = datetime.strptime(
+                            str(date_value),
+                            "%Y:%m:%d %H:%M:%S"
+                        )
+                    except (ValueError, TypeError):
+                        captured_at = None
+
+    except Exception as error:
+        raise ValueError(f"Invalid or unreadable image: {error}")
+
+    if captured_at is None:
+        captured_at = datetime.fromtimestamp(image_path.stat().st_mtime)
+
+    metadata = {
+        "format": image_format,
+        "mode": image_mode
+    }
+
+    return width, height, captured_at, metadata
+
+
+# --------------------------------------------------
+# DATABASE PHOTO RECORD
+# --------------------------------------------------
+
+def save_photo_to_database(
+    filename: str,
+    original_name: str,
+    file_path: Path,
+    mime_type: str,
+    size_bytes: int
+):
+    width, height, captured_at, metadata = extract_photo_metadata(
+        file_path
+    )
+
+    relative_path = file_path.relative_to(BASE_DIR).as_posix()
+
+    db = SessionLocal()
+
+    try:
+        photo = Photo(
+            filename=filename,
+            original_name=original_name,
+            file_path=relative_path,
+            mime_type=mime_type,
+            size_bytes=size_bytes,
+            width=width,
+            height=height,
+            captured_at=captured_at,
+            metadata_json=metadata
+        )
+
+        db.add(photo)
+        db.commit()
+        db.refresh(photo)
+
+        return photo.id
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+# --------------------------------------------------
 # HOME
 # --------------------------------------------------
 
@@ -95,20 +213,27 @@ async def health_check():
 @app.get("/api/dashboard")
 async def dashboard():
 
-    photos = [
-        file for file in UPLOAD_DIR.iterdir()
-        if file.is_file()
-        and file.suffix.lower() in ALLOWED_EXTENSIONS
-    ]
+    db = SessionLocal()
 
-    total_size = sum(file.stat().st_size for file in photos)
+    try:
+        total_photos = db.query(func.count(Photo.id)).scalar() or 0
 
-    return {
-        "total_photos": len(photos),
-        "people_indexed": 0,
-        "total_events": 0,
-        "storage_used": f"{total_size / (1024 ** 3):.2f} GB"
-    }
+        total_size = sum(
+            file.stat().st_size
+            for file in UPLOAD_DIR.iterdir()
+            if file.is_file()
+            and file.suffix.lower() in ALLOWED_EXTENSIONS
+        )
+
+        return {
+            "total_photos": total_photos,
+            "people_indexed": 0,
+            "total_events": 0,
+            "storage_used": f"{total_size / (1024 ** 3):.2f} GB"
+        }
+
+    finally:
+        db.close()
 
 
 # --------------------------------------------------
@@ -128,18 +253,21 @@ async def upload_photos(files: list[UploadFile] = File(...)):
 
     for file in files:
 
-        extension = Path(file.filename or "").suffix.lower()
+        original_name = file.filename or "unnamed_image"
+        extension = Path(original_name).suffix.lower()
 
         if extension not in ALLOWED_EXTENSIONS:
+            await file.close()
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported image format: {file.filename}"
+                detail=f"Unsupported image format: {original_name}"
             )
 
         if file.content_type not in ALLOWED_CONTENT_TYPES:
+            await file.close()
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid image content type: {file.filename}"
+                detail=f"Invalid image content type: {original_name}"
             )
 
         unique_name = f"{uuid4().hex}{extension}"
@@ -160,7 +288,7 @@ async def upload_photos(files: list[UploadFile] = File(...)):
                     if size > MAX_FILE_SIZE:
                         raise HTTPException(
                             status_code=413,
-                            detail=f"{file.filename} exceeds 20 MB"
+                            detail=f"{original_name} exceeds 20 MB"
                         )
 
                     output.write(chunk)
@@ -168,20 +296,48 @@ async def upload_photos(files: list[UploadFile] = File(...)):
             if size == 0:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"{file.filename} is empty"
+                    detail=f"{original_name} is empty"
                 )
 
+            # Validate image and save its metadata in SQLite.
+            photo_id = save_photo_to_database(
+                filename=unique_name,
+                original_name=original_name,
+                file_path=destination,
+                mime_type=file.content_type,
+                size_bytes=size
+            )
+
             uploaded.append({
-                "original_name": file.filename,
+                "id": photo_id,
+                "original_name": original_name,
                 "saved_name": unique_name,
                 "size_bytes": size,
                 "status": "uploaded"
             })
 
-        except Exception:
+        except HTTPException:
             if destination.exists():
                 destination.unlink()
             raise
+
+        except ValueError as error:
+            if destination.exists():
+                destination.unlink()
+
+            raise HTTPException(
+                status_code=400,
+                detail=str(error)
+            )
+
+        except Exception:
+            if destination.exists():
+                destination.unlink()
+
+            raise HTTPException(
+                status_code=500,
+                detail="Photo upload or database save failed."
+            )
 
         finally:
             await file.close()
@@ -299,13 +455,11 @@ async def face_search(
             detail="Threshold must be between -1 and 1"
         )
 
-    # Temporary reference photo, outside permanent gallery.
     temp_path = STORAGE_DIR / f"reference_{uuid4().hex}{extension}"
 
     size = 0
 
     try:
-
         with temp_path.open("wb") as output:
 
             while True:
@@ -330,7 +484,6 @@ async def face_search(
                 detail="Reference photo is empty"
             )
 
-        # Run face recognition without blocking the async event loop.
         result = await run_in_threadpool(
             search_gallery,
             temp_path,
@@ -338,7 +491,6 @@ async def face_search(
             threshold
         )
 
-        # Add frontend-compatible image URLs.
         for match in result["matches"]:
             match["url"] = f"/api/media/{match['filename']}"
 

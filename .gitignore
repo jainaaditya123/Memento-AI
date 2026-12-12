@@ -26,3 +26,12 @@ coverage/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Private database files
+/storage/*.db
+/storage/*.db-*
+/storage/*.sqlite
+/storage/*.sqlite3
+
+# Local backup files
+/backend/*_before_database.py
